@@ -11,9 +11,10 @@ RIFE would get the pictures of BEFORE and AFTER and have to invent NOW. We measu
     6 shape_change       which spots bend, instead of moving in one piece?
     7 change             how much did lamps, sky and glowing materials change?
     8 pattern_slip       does a checkerboard / brick / stripe pattern move half a repeat or more?
+    9 more causes        moving texture detail, thin parts, hair, all particles, glow, noise, lamp colour, motion blur
 
 Run:  blender -b scene.blend -P small_reader.py -- --out reader.csv --start 1 --end 100
-Output: one CSV row per frame, with the 14 values the Complexity Scorer uses.
+Output: one CSV row per frame: the 14 values the Complexity Scorer uses, plus 8 more causes (algorithm 9).
 """
 import argparse, csv, math, sys
 import bpy
@@ -122,6 +123,7 @@ class Moment:
         self.to_screen = lens @ self.to_camera
         self.px_per_unit = lens[0, 0] * self.width / 2                # px of a 1 m thing that is 1 m away
         self.flat_camera = cam.data.type == "ORTHO"
+        self.seed = scene.cycles.seed if scene.render.engine == "CYCLES" else 0
 
         self.visible = names_in_render(scene)
         self.numbers = numbers                                        # object name -> number
@@ -199,6 +201,7 @@ class Moment:
     def read_objects(self, scene):
         self.matrix, self.centres, self.box, self.pattern, self.seen = {}, {}, {}, {}, set()
         self.particles = 0
+        self.all_particles, self.hair, self.face_look = 0, 0, {}
         hit_numbers = set(self.obj.tolist())
         for name in self.visible:
             ob = scene.objects[name].evaluated_get(self.depsgraph)
@@ -219,11 +222,17 @@ class Moment:
                 mesh.polygons.foreach_get("center", centres)
                 self.centres[i] = centres.reshape(-1, 3).astype(float)
                 self.pattern[i] = pattern_size(ob)
+                self.face_look[i] = face_looks(ob, mesh)
             elif self.small_but_visible(scene, name, mesh):
                 self.seen.add(i)
             for system in ob.particle_systems:
                 if system.settings.type == "EMITTER" and system.settings.render_type in ("OBJECT", "COLLECTION"):
                     self.particles += sum(p.alive_state == "ALIVE" for p in system.particles)
+                if system.settings.type == "EMITTER" and system.settings.render_type != "NONE":
+                    self.all_particles += sum(p.alive_state == "ALIVE" for p in system.particles)
+                if system.settings.type == "HAIR":
+                    children = system.settings.rendered_child_count if system.settings.child_type != "NONE" else 0
+                    self.hair += len(system.particles) * max(1, children)
             if ob.type != "MESH":
                 ob.to_mesh_clear()
 
@@ -245,6 +254,8 @@ class Moment:
     def read_lights(self, scene):
         """Strength of every lamp, of the sky, and of every glowing material."""
         self.lamps = {ob.name: ob.data.energy for ob in scene.objects if ob.type == "LIGHT" and not ob.hide_render}
+        self.lamp_colour = {ob.name: np.array(ob.data.color[:]) for ob in scene.objects if ob.type == "LIGHT" and not ob.hide_render}
+        self.hair += sum(len(ob.data.curves) for ob in scene.objects if ob.type == "CURVES" and not ob.hide_render)
         self.sky, self.sky_colour, self.glow = {}, np.zeros(3), {}
         for node in (scene.world.node_tree.nodes if scene.world and scene.world.node_tree else []):
             if node.type == "BACKGROUND":
@@ -379,6 +390,58 @@ def pattern_slip(now, speed):
     return np.mean((np.nan_to_num(speed) > MOVES) & (np.nan_to_num(speed) / repeat >= 0.5))
 
 
+# ================================================================ algorithm 9: more causes the tests found
+def material_look(mat):
+    """(has a texture, glows) for one material."""
+    nodes = mat.node_tree.nodes if mat and mat.node_tree else []
+    textured = any(n.type.startswith("TEX_") and n.type != "TEX_COORD" and any(o.is_linked for o in n.outputs) for n in nodes)
+    glows = False
+    for n in nodes:
+        if n.type not in ("EMISSION", "BSDF_PRINCIPLED"):
+            continue
+        strength = n.inputs.get("Strength" if n.type == "EMISSION" else "Emission Strength")
+        colour = n.inputs.get("Color" if n.type == "EMISSION" else "Emission Color")
+        if strength and colour and (strength.is_linked or strength.default_value > 0) \
+                and (colour.is_linked or max(colour.default_value[:3]) > 0):        # black glow is no glow
+            glows = True
+    return textured, glows
+
+
+def face_looks(ob, mesh):
+    """For every face of the object: [has a texture, glows]."""
+    looks = np.array([material_look(slot.material) for slot in ob.material_slots] or [(False, False)])
+    index = np.zeros(len(mesh.polygons), int)
+    mesh.polygons.foreach_get("material_index", index)
+    return looks[np.minimum(index, len(looks) - 1)]
+
+
+def more_causes(before, now, after, speed):
+    """Causes from the tests that algorithms 1-8 do not cover."""
+    textured, glowing = np.zeros(len(now.obj), bool), np.zeros(len(now.obj), bool)
+    for i, looks in now.face_look.items():
+        spots = np.flatnonzero(now.obj == i)
+        face = np.clip(now.face[spots], 0, len(looks) - 1)
+        textured[spots], glowing[spots] = looks[face, 0], looks[face, 1]
+    moving = np.nan_to_num(speed) > MOVES
+    ids = now.obj.reshape(GRID_H, GRID_W)
+    thin = np.zeros((GRID_H, GRID_W), bool)                         # one spot wide: both neighbours show something else
+    thin[:, 1:-1] |= (ids[:, 1:-1] != ids[:, :-2]) & (ids[:, 1:-1] != ids[:, 2:])
+    thin[1:-1] |= (ids[1:-1] != ids[:-2]) & (ids[1:-1] != ids[2:])
+    thin = thin.ravel() & (now.obj != NOTHING)
+    colour = [np.abs(after.lamp_colour[k] - before.lamp_colour[k]).max() for k in before.lamp_colour.keys() & after.lamp_colour.keys()]
+    scene = bpy.context.scene
+    return {
+        "texture_moving_frac": np.mean(textured & moving),          # fine detail painted on: textures
+        "thin_moving_frac": np.mean(thin & moving),                 # fine detail in the shape: wires, leaf edges, strands
+        "hair_strands": now.hair,                                   # too thin for the rays: just count them
+        "particles_all": now.all_particles,                         # every live particle, drawn in any way
+        "glow_frac": np.mean(glowing),                              # glowing area on screen
+        "noise_changes": float(scene.render.engine == "CYCLES" and (scene.cycles.use_animated_seed or before.seed != after.seed)),
+        "light_colour_delta": max(colour, default=0.0),             # 0 = same colour, 1 = e.g. white to black
+        "motion_blur": float(scene.render.use_motion_blur),
+    }
+
+
 # ================================================================ one row of the CSV
 def measure(before, now, after, plain_sky):
     bent_b, rigid_b = follow_points(now, before)
@@ -411,6 +474,7 @@ def measure(before, now, after, plain_sky):
         "particles_alive": now.particles,
         "id_change_frac": np.mean(before.obj != after.obj),
         "pattern_slip_frac": pattern_slip(now, speed),
+        **more_causes(before, now, after, speed),
     }
 
 
