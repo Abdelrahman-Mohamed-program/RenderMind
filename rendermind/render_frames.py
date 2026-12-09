@@ -8,6 +8,19 @@ if "info" in job:
     json.dump(dict(start=s.frame_start, end=s.frame_end, step=s.frame_step, x=r.resolution_x, y=r.resolution_y, pct=r.resolution_percentage,
                    blur=r.use_motion_blur, camera=s.camera is not None, engine=r.engine), open(job["info"], "w"))
 else:
+    if r.engine == "CYCLES" and s.cycles.device == "GPU":          # the file asks for the GPU: make sure Blender has one switched on
+        cy = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+            try:
+                cy.compute_device_type = kind
+            except TypeError:
+                continue                              # not on this computer
+            cy.get_devices()
+            if any(d.type == kind for d in cy.devices):
+                for d in cy.devices:
+                    d.use = d.type == kind
+                print("[render] GPU:", kind, [d.name for d in cy.devices if d.use], flush=True)
+                break
     if hasattr(r.image_settings, "media_type"):
         r.image_settings.media_type = "IMAGE"
     r.image_settings.file_format = "PNG"; r.image_settings.color_mode = "RGB"; r.image_settings.color_depth = "8"

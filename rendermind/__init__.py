@@ -80,7 +80,7 @@ def start(operator, context, blend=None, read_only=False):
     problem = None
     if Job.process:
         problem = "RenderMind is already running."
-    elif blend is None and (not bpy.data.filepath or bpy.data.is_dirty):
+    elif blend is None and not bpy.data.filepath:
         problem = "Save your file first. RenderMind works on the saved file."
     elif blend is not None and not os.path.isfile(blend):
         problem = "Choose a .blend file."
@@ -92,6 +92,8 @@ def start(operator, context, blend=None, read_only=False):
         operator.report({'ERROR'}, problem)
         return {'CANCELLED'}
 
+    if blend is None and bpy.data.is_dirty:            # some files look changed right after opening, so only warn
+        operator.report({'WARNING'}, "Unsaved changes are not used. RenderMind works on the saved file.")
     blend = blend or bpy.data.filepath
     Job.folder = os.path.splitext(blend)[0] + "_rendermind"
     os.makedirs(Job.folder, exist_ok=True)
